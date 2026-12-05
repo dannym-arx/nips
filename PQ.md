@@ -79,7 +79,7 @@ Post-quantum signatures use the context string parameter of FIPS 204 and FIPS 20
 
 A decoder MUST reject any input that its encoder would not produce byte for byte: non-minimal `uvar`, trailing bytes, invalid UTF-8, unsorted or duplicated entries where order is defined, and unknown values in closed enums. Every value therefore has exactly one encoding, and nothing is ever re-serialized before hashing.
 
-An item of `list<T>` whose encoding is not fixed-size is itself wrapped in `bytes`: a `uvar` length followed by the item's canonical encoding. Only fixed-size items (`u8`, `u64`, `u8[N]`) are written back to back without a prefix. Without this rule, a list of variable-length structs such as the filters in a `REQ` frame cannot be delimited.
+An item of `list<T>` whose encoding is not fixed-size is itself wrapped in `bytes`: a `uvar` length followed by the item's canonical encoding. Only fixed-size items (`u8`, `u64`, `u8[N]`) are written back to back without a prefix, and a `bytes` field inside a framed item is not wrapped a second time. A decoder MUST reject trailing bytes inside any length-prefixed item and after the last item of a list or message (otherwise two encodings of the same value hash differently), and MUST enforce an implementation-defined maximum item count and maximum item size (relays advertise theirs). Without this rule, a list of variable-length structs such as the filters in a `REQ` frame cannot be delimited.
 
 ### 2.3 Algorithms
 
@@ -208,7 +208,7 @@ Two validly signed states with the same pair and different `state_id` prove that
 
 ### 3.5 Revocation
 
-- Retired: events signed by the key stay valid if `created_at` is at or before both `retired_at` and `not_after`. A thief who holds a retired key can still sign backdated events. If theft is possible, use compromised instead.
+- Retired: events signed by the key stay valid if `created_at` is at or before both `retired_at` and `not_after`. A thief who holds a retired key can still sign backdated events — `created_at` is author-chosen and the 24-hour future clamp of section 3.4 does not bound the past — so for **newly ingested** events from a retired or compromised key, `created_at` alone never proves age: the relay MUST reject them (`key-not-valid`) unless the event carries an OpenTimestamps-style proof committing it to a block before `retired_at` (or before the compromise marker). Events already stored before the retirement keep their standing. If theft is possible, use compromised instead.
 - Compromised: every event signed by the key is invalid, whatever its `created_at` says. Relays delete those events. The owner may sign again, under a current key, any event they want to keep.
 
 <picture>
@@ -408,7 +408,7 @@ Splitting markdown into segments would break parsing when a reference sits insid
 
 ### 4.8 Private section
 
-`private` holds an encrypted `refs ‖ fields ‖ content_type ‖ content`: `nonce u8[24] ‖ ciphertext`, XChaCha20-Poly1305 with a fresh random nonce, the account data key from section 7, and the event header (`version` through `d`) as AAD, so a ciphertext lifted from one event doesn't decrypt under another. Ref segments and `ref:N` links in private content point into the private refs. Relays don't index private refs. The kind defines who can decrypt the section (section 7).
+`private` holds `nonce u8[24] ‖ ciphertext`, XChaCha20-Poly1305 with a fresh random 192-bit nonce from a CSPRNG (never derived from the event or key), the account data key from section 7 stretched through HKDF-SHA256 with label `nostr/private-v1`, and the event header (`version` through `d`, exactly as serialized in the body) as AAD, so a ciphertext lifted from one event doesn't decrypt under another. Ref segments and `ref:N` links in private content point into the private refs. Relays don't index private refs. The kind defines who can decrypt the section (section 7).
 
 ### 4.9 Locators
 
@@ -426,7 +426,7 @@ On `EVENT`, a relay MUST:
 4. Find `key_id` among the hot keys of any stored key state for this author, newest state first, then in the retired-key lists those states name. If the key isn't found and the relay lacks one of those lists, reply `unknown-key`. The client then sends `RETIRED_KEYS` and retries. Reject with `key-not-valid` if the key isn't found at all, if it is compromised, if `created_at` is later than `not_after` (or `retired_at` for a retired key), or if `kind` isn't in the key's `kinds` list.
 5. Verify every component signature over the computed id.
 6. Store the event according to its class, and index its refs.
-7. If the event carries a ref with relation `delete`, the relay MUST NOT act on it unless the target is an event or address the relay stores whose author equals this event's `author`. On a valid delete the relay SHOULD stop serving the target and MAY delete it, as in NIP-09. Delete refs from any other author are indexed like any other ref and never acted on.
+7. If the event carries a ref with relation `delete`, the relay MUST NOT act on it unless the target is an event or address the relay stores whose author identity (`nid`) equals this event's `author`, and the deleting key is a currently valid (non-retired, non-revoked) hot key of that identity in the current key state — so a user rotating off a compromised hot key keeps the ability to delete attacker events, while the stolen key itself cannot issue deletes after revocation. Anonymous events (section 4.2) can never act on delete refs. On a valid delete the relay SHOULD stop serving the target and MAY delete it, as in NIP-09. Delete refs from any other author are indexed like any other ref and never acted on.
 
 The checks run in this order so the cheap ones never wait behind the expensive ones: encoding, size and directives before key states, key states before signatures. An anonymous event skips the key and signature checks: after the encoding and directive checks, the relay rejects it if it is replaceable or addressable or lacks an `expiration` directive.
 
