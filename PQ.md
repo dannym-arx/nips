@@ -208,7 +208,7 @@ Two validly signed states with the same pair and different `state_id` prove that
 
 ### 3.5 Revocation
 
-- Retired: events signed by the key stay valid if `created_at` is at or before both `retired_at` and `not_after`. A thief who holds a retired key can still sign backdated events — `created_at` is author-chosen and the 24-hour future clamp of section 3.4 does not bound the past — so for **newly ingested** events from a retired or compromised key, `created_at` alone never proves age: the relay MUST reject them (`key-not-valid`) unless the event carries an OpenTimestamps-style proof committing it to a block before `retired_at` (or before the compromise marker). Events already stored before the retirement keep their standing. If theft is possible, use compromised instead.
+- Retired: events signed by the key stay valid if `created_at` is at or before both `retired_at` and `not_after`. A thief who holds a retired key can still sign backdated events — `created_at` is author-chosen and the 24-hour future clamp of section 3.4 does not bound the past — so the validation rule for any event from a retired or compromised key is fixed and clock-independent, wherever and whenever it is submitted: it is valid only if it carries an OpenTimestamps-style proof committing it to a block before `retired_at` (or before the compromise marker), or if the relay had already accepted and stored it before that key state arrived (grandfathered, a status that never changes retroactively). `created_at` alone never proves age; unanchored events arriving after the retirement state MUST be rejected (`key-not-valid`). If theft is possible, use compromised instead.
 - Compromised: every event signed by the key is invalid, whatever its `created_at` says. Relays delete those events. The owner may sign again, under a current key, any event they want to keep.
 
 <picture>
@@ -408,7 +408,7 @@ Splitting markdown into segments would break parsing when a reference sits insid
 
 ### 4.8 Private section
 
-`private` holds `nonce u8[24] ‖ ciphertext`, XChaCha20-Poly1305 with a fresh random 192-bit nonce from a CSPRNG (never derived from the event or key), the account data key from section 7 stretched through HKDF-SHA256 with label `nostr/private-v1`, and the event header (`version` through `d`, exactly as serialized in the body) as AAD, so a ciphertext lifted from one event doesn't decrypt under another. Ref segments and `ref:N` links in private content point into the private refs. Relays don't index private refs. The kind defines who can decrypt the section (section 7).
+`private` holds `nonce u8[24] ‖ ciphertext`, XChaCha20-Poly1305 with a fresh random 192-bit nonce from a CSPRNG (never derived from the event or key). The 32-byte AEAD key is HKDF-SHA256(ikm = the account data key from section 7, salt = the nonce, info = `nostr/private-v1` ‖ the event header (`version` through `d`, exactly as serialized in the body)), so a ciphertext lifted from one event fails to decrypt under another. Ref segments and `ref:N` links in private content point into the private refs. Relays don't index private refs. The kind defines who can decrypt the section (section 7).
 
 ### 4.9 Locators
 
