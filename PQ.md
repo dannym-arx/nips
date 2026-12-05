@@ -79,6 +79,8 @@ Post-quantum signatures use the context string parameter of FIPS 204 and FIPS 20
 
 A decoder MUST reject any input that its encoder would not produce byte for byte: non-minimal `uvar`, trailing bytes, invalid UTF-8, unsorted or duplicated entries where order is defined, and unknown values in closed enums. Every value therefore has exactly one encoding, and nothing is ever re-serialized before hashing.
 
+An item of `list<T>` whose encoding is not fixed-size is itself wrapped in `bytes`: a `uvar` length followed by the item's canonical encoding. Only fixed-size items (`u8`, `u64`, `u8[N]`) are written back to back without a prefix. Without this rule, a list of variable-length structs such as the filters in a `REQ` frame cannot be delimited.
+
 ### 2.3 Algorithms
 
 | Id | Algorithm | Family | Role | Public key | Signature or ciphertext |
@@ -103,7 +105,7 @@ Sig       = list<bytes>          // one signature per component, in the same ord
 - A Key MUST contain at least one classical and at least one post-quantum component, and every component MUST use an algorithm registered for the key's role. More than two components are allowed, for example SLH-DSA, ML-DSA-87 and Ed25519 in one root key.
 - Every component signs the same digest with the same label (section 2.1).
 - A key can't be split. `key_id` and the inception record commit to the whole Key, so the signature of one component alone matches no key.
-- Ed25519 signatures are verified under the ZIP-215 rules, and ECDSA signatures MUST have a low S value. Otherwise two relays could disagree about the same signature.
+- Ed25519 signatures are verified under the ZIP-215 rules, and ECDSA signatures MUST have a low S value and the fixed-width encoding `r ‖ s`, 32 bytes each, not DER. Otherwise two relays could disagree about the same signature.
 - The KEM is hybrid too. X-Wing holds as long as either ML-KEM-768 or X25519 does.
 
 The recommended root key is SLH-DSA-SHA2-128s with a classical component. SLH-DSA depends only on hash functions, a different assumption from the lattice-based hot keys. If ML-DSA breaks, the roots can still revoke every hot key and move to another algorithm. The classical component can live on a hardware token, since most tokens sign with Ed25519 or P-256 but not with SLH-DSA. The recommended hot key is BIP-340 with ML-DSA-44.
@@ -114,7 +116,7 @@ Performance doesn't drive any of these choices. A hybrid key runs both algorithm
 
 Kinds, classes, algorithms, relations, target types, segment types, global field numbers, directives, frame types and reason codes all live in one registry file in the spec repository. A number is assigned when its NIP merges. Numbers are never reused. There is no experimental range on the public network; experiments run on private relays.
 
-Relays need a registry update only to accept a new directive type (section 4.4) or a new signature algorithm. Relays and clients MUST implement every registered signature algorithm that isn't reserved, so the algorithms a user picks never limit which relays accept their events. Unknown kinds, relations, target types and fields need no relay update (sections 4.5 and 5).
+Relays need a registry update only to accept a new directive type (section 4.4) or a new signature algorithm. Relays and clients MUST implement the mandatory core: BIP-340 (5), ML-DSA-44 (1) and the X-Wing KEM (16), plus the hybrid rules of section 2.3. Every other registered algorithm is optional: a relay advertises the algorithms it verifies alongside its other limits, and a client picks root and hot algorithms its relays can verify. This trades the guarantee that any user's algorithms work everywhere for not forcing every implementation to ship every new algorithm on day one. Unknown kinds, relations, target types and fields need no relay update (sections 4.5 and 5).
 
 ## 3. Identity
 
@@ -145,7 +147,7 @@ A 2-of-3 root set (hardware key, paper backup, social recovery) is the recommend
 ### 3.2 Seeds
 
 - Every seed is 32 bytes from a CSPRNG. No key is ever derived from a legacy `nsec` or from a legacy NIP-06 mnemonic. The link record in section 9 proves continuity with the old key instead.
-- Each key component is derived with HKDF-SHA256 from the seed, with `info` set to the label followed by the component's `alg` byte, expanded to the seed length the algorithm's key generation takes.
+- Each key component is derived with HKDF-SHA256 from the seed, with `info` set to the label followed by the component's `alg` byte, expanded to the seed length the algorithm's key generation takes. If the expansion isn't a valid secret key for the algorithm — a BIP-340 scalar of zero, or at or above the curve order — the component is re-expanded with a counter byte appended to `info`, starting at 1.
 - The next root set SHOULD come from a separate seed, stored separately. If both sets come from one seed, pre-rotation protects against a leaked root key but not against a leaked seed.
 - Hot keys are generated on the device that uses them. Their secret keys never leave that device.
 
@@ -179,6 +181,7 @@ key_id   = first 8 bytes of H("nostr/key", encoding of the Key)
 - `not_after` MUST NOT be later than `created_at` plus 366 days. The cold roots therefore sign at least once a year.
 - `kinds` restricts what the hot key may sign. An empty list means any kind. A browser session can get a key that only posts notes and reactions.
 - A key is retired by moving it from `hot` into a retired-key list. Retired-key lists are content-addressed records that relays serve by hash. The state keeps only their 32-byte hashes, so it doesn't grow with every old device. A client fetches a retired-key list only when it meets a `key_id` that isn't in `hot`.
+- A rotation SHOULD carry every still-valid hot key forward into the new state's `hot` list, or move it into a retired-key list. A hot key that appears in no stored state becomes unverifiable: relays answer `key-not-valid` for the events it signed (section 5).
 - A key is marked compromised by adding its `key_id` to `compromised`. That list is never pruned.
 
 ### 3.4 Validating a key state
@@ -190,10 +193,11 @@ A client or relay MUST check, in order:
 3. Every root key and hot key is a hybrid key valid for its role (section 2.3).
 4. The signatures meet the threshold of the current root set.
 5. Every hot key respects the `not_after` limit and has a unique `key_id`.
+6. `created_at` is not more than 24 hours in the future. Otherwise a future-dated state extends the `not_after` window of every hot key it carries.
 
 States are ordered by the pair `(number of establishments, seq)`. A state with a lower pair than the cached one is ignored. Ordering on establishments first means a thief holding an old root set can't override a rotation by publishing a higher `seq`. `prev` gives each state a hash link to its predecessor for audits. Gaps are allowed, because a client may miss states.
 
-Two validly signed states with the same pair and different `state_id` prove that the roots signed conflicting states. Relays keep and serve both, and clients mark the identity as compromised.
+Two validly signed states with the same pair and different `state_id` prove that the roots signed conflicting states. Relays keep and serve both, and clients quarantine the identity — they show a warning instead of its content — until a valid state with a higher pair than both forks replaces them. A thief holding the current roots can keep a fork alive, so the durable fix is an establishment rotation (section 3.1), which the thief can't follow.
 
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="https://cherry.cyberguy.fyi/431a30292ad297c40b2e4051eff8c69d224dfc43c45112230564e4927672f536.svg">
@@ -314,6 +318,7 @@ Ref = relation uvar ‖ type uvar ‖ target bytes
 - An empty Topic namespace means a hashtag, and its value MUST be lowercase. A namespaced Topic replaces the NIP-32 `L` and `l` tags.
 - The optional kind on an Event target makes filters like "comments on events of kind X" possible without fetching the targets.
 - Relays answer prefix queries on Geo targets. One ref replaces the repeated `g` tags at every precision.
+- A client that fetches a Blob target MUST verify the sha256 digest and the size against the target before using the blob, and SHOULD treat a `mime` it can't use as an opaque download.
 - `relation` MUST NOT be 0. A list MUST NOT contain the same `(relation, type, target)` twice. Order is significant, because content segments point into the list by index.
 - Relays index every ref by `(type, target)` and by `(relation, type, target)`. They do this even for relations and types they don't know, because the target is length-prefixed and they can index it as opaque bytes. Relays MAY cap the number of refs per event and advertise the cap.
 
@@ -387,7 +392,7 @@ Segment = 0x00 ‖ text utf8
   <img alt="Content segments for &quot;gm @alice, see this&quot;: Text(&quot;gm &quot;), Ref(1) and Text(&quot;, see this&quot;). Ref(1) points at entry 1 of the refs list, a mention of the Identity alice; entry 0 is a reply to an event. The rendered line shows gm @alice, see this, with @alice highlighted: the client fills in alice's current name from ref 1." src="https://cherry.cyberguy.fyi/daeaf8402d6e0b55c25c8d840b4f878497db130ff4fd5da77ef7eedc16eeded1.svg">
 </picture>
 
-- There are no offsets or lengths to compute, so mentions can't drift. Text segments are literal and need no escaping.
+- Mentions are structural references instead of text offsets, so they can't drift. Text segments are literal and need no escaping.
 - Canonical form: no empty Text segment and no two Text segments in a row. Encoders merge them, and decoders reject anything else.
 - A Ref index outside `refs` makes the event malformed. Relays don't parse content, so clients MUST check this.
 - A client renders a Ref segment from its target, for example the current display name or a preview card. If it doesn't know the target type, it renders `label`, or `[reference]` when there is no label.
@@ -403,7 +408,7 @@ Splitting markdown into segments would break parsing when a reference sits insid
 
 ### 4.8 Private section
 
-`private` holds an encrypted `refs ‖ fields ‖ content_type ‖ content`. Ref segments and `ref:N` links in private content point into the private refs. Relays don't index private refs. The kind defines who can decrypt the section (section 7).
+`private` holds an encrypted `refs ‖ fields ‖ content_type ‖ content`: `nonce u8[24] ‖ ciphertext`, XChaCha20-Poly1305 with a fresh random nonce, the account data key from section 7, and the event header (`version` through `d`) as AAD, so a ciphertext lifted from one event doesn't decrypt under another. Ref segments and `ref:N` links in private content point into the private refs. Relays don't index private refs. The kind defines who can decrypt the section (section 7).
 
 ### 4.9 Locators
 
@@ -415,14 +420,15 @@ Unsigned locators can't break integrity, because event ids and blob hashes verif
 
 On `EVENT`, a relay MUST:
 
-1. Decode the body under the canonical rules in section 2.2, and reply `invalid` on failure.
-2. If `author` is 32 zero bytes, the event is anonymous. Reject it with `invalid` if its class is replaceable or addressable, then skip to step 5. Otherwise load the author's key state. If the relay has none, reply `unknown-author`. The client then sends `STATE` and retries.
-3. Find `key_id` among the hot keys, then in the retired-key lists the state names. If the key isn't found and the relay lacks one of those lists, reply `unknown-key`. The client then sends `RETIRED_KEYS` and retries. Reject with `key-not-valid` if the key isn't found at all, if it is compromised, if `created_at` is later than `not_after` (or `retired_at` for a retired key), or if `kind` isn't in the key's `kinds` list.
-4. Verify every component signature over the computed id.
-5. Reject with `unknown-directive` if the event carries a directive type the relay doesn't know, then enforce every known directive.
+1. Decode the body under the canonical rules in section 2.2, and reply `invalid` on failure. Reject with `too-large` if the event exceeds the relay's size limit. The relay MAY also reject an event whose `created_at` is more than 24 hours in the future.
+2. Reject with `unknown-directive` if the event carries a directive type the relay doesn't know, then enforce every known directive. This runs before any key or signature work: `expiration` and `pow` are cheap, signatures are not.
+3. If `author` is 32 zero bytes, the event is anonymous. Reject it with `invalid` if its class is replaceable or addressable, or if it has no `expiration` directive, then skip to step 6. Otherwise load the author's key state. If the relay has none, reply `unknown-author`. The client then sends `STATE` and retries.
+4. Find `key_id` among the hot keys of any stored key state for this author, newest state first, then in the retired-key lists those states name. If the key isn't found and the relay lacks one of those lists, reply `unknown-key`. The client then sends `RETIRED_KEYS` and retries. Reject with `key-not-valid` if the key isn't found at all, if it is compromised, if `created_at` is later than `not_after` (or `retired_at` for a retired key), or if `kind` isn't in the key's `kinds` list.
+5. Verify every component signature over the computed id.
 6. Store the event according to its class, and index its refs.
+7. If the event carries a ref with relation `delete`, the relay MUST NOT act on it unless the target is an event or address the relay stores whose author equals this event's `author`. On a valid delete the relay SHOULD stop serving the target and MAY delete it, as in NIP-09. Delete refs from any other author are indexed like any other ref and never acted on.
 
-For a signed event, the checks run in this order. An anonymous event skips the key and signature checks: after the encoding check, the relay rejects it if it is replaceable or addressable, then checks its directives.
+The checks run in this order so the cheap ones never wait behind the expensive ones: encoding, size and directives before key states, key states before signatures. An anonymous event skips the key and signature checks: after the encoding and directive checks, the relay rejects it if it is replaceable or addressable or lacks an `expiration` directive.
 
 ```mermaid
 ---
@@ -451,7 +457,9 @@ config:
 flowchart TD
   A["Signed EVENT"] --> B("Canonical?")
   B -- "no" --> R1["invalid"]
-  B -- "yes" --> D("Key state stored?")
+  B -- "yes" --> G("Directives known?")
+  G -- "no" --> R7["unknown-directive"]
+  G -- "yes" --> D("Key state stored?")
   D -- "no" --> R2["unknown-author"]
   D -- "yes" --> E("key_id found?")
   E -- "no, list missing" --> R3["unknown-key"]
@@ -460,9 +468,7 @@ flowchart TD
   F -- "no" --> R5["key-not-valid"]
   F -- "yes" --> S("Signature valid?")
   S -- "no" --> R6["bad-signature"]
-  S -- "yes" --> G("Directives known?")
-  G -- "no" --> R7["unknown-directive"]
-  G -- "yes" --> H["Store, index refs"]
+  S -- "yes" --> H["Store, index refs"]
 ```
 
 When a newer key state marks a key compromised, the relay deletes every event that key signed.
@@ -639,6 +645,7 @@ A filter matches an event only if every non-empty field matches. A field matches
 There is no login. A relay learns who a client is only from the signed events the client publishes over that connection.
 
 - Clients SHOULD read over a different connection from the one they publish signed events on. Otherwise the relay can tie everything the client reads to the identity that published.
+- Clients SHOULD fetch key states, key packages and mailbox-tag filters on the read-only connection too. Those lookups tell the relay who the client interacts with and which mailboxes it reads.
 - Clients SHOULD publish anonymous events over a connection that carries no signed events, for the same reason.
 - Separate connections don't hide a shared IP address. Clients that need that use Tor or a VPN.
 
@@ -647,7 +654,7 @@ There is no login. A relay learns who a client is only from the signed events th
 - Accounts have no static KEM key. NIP-44 between long-lived keys has no forward secrecy, and a post-quantum KEM doesn't fix that.
 - Each device publishes key packages signed by its hot key. They contain X-Wing init keys, and the device rotates them without the cold roots.
 - Direct messages and groups run MLS (Marmot), with an X-Wing-based ciphersuite and the device's hybrid hot key as its signature key. Each credential is bound to the `nid` through the hot key certificate in the key state. A companion spec defines the details.
-- MLS messages are anonymous events (section 4.2). MLS already authenticates the sender inside the ciphertext, so an outer signature would only tell the relay who sent the message. Relays MAY require a `pow` directive on anonymous events to limit spam. Anonymous events SHOULD carry an `expiration` directive, because nobody can delete them.
+- MLS messages are anonymous events (section 4.2). MLS already authenticates the sender inside the ciphertext, so an outer signature would only tell the relay who sent the message. Relays MAY require a `pow` directive on anonymous events to limit spam. Anonymous regular events MUST carry an `expiration` directive (section 5), because nobody can delete them.
 - Encrypted messages never point at a recipient's or member's nid. Each message carries one ref with relation `deliver` and a Mailbox target. Group messages use a mailbox tag exported from the group's MLS secrets with the label `nostr/mailbox`. The tag changes every epoch, so outsiders can't link messages across epochs or tell which group a message belongs to. Members subscribe to the current tag.
 - A key package carries a random mailbox tag for first contact. Welcome messages are delivered to that tag. Anyone who fetches the key package can count the Welcomes its owner receives, but can't read them.
 - Private sections the account encrypts for itself (private list entries, drafts) use an account data key. The account's own devices share that key through an MLS group that contains only them.
@@ -770,7 +777,7 @@ Clients that publish to both protocols generate both formats from their own data
 The link proves that a legacy key and a new identity belong to the same person.
 
 1. The user publishes a legacy event of a newly registered link kind, with the tag `["nid", <hex nid>]`, signed by the secp256k1 key.
-2. The user publishes a binary event of kind `link`, addressable with `d = legacy_pk`, signed by a hot key. Its fields carry:
+2. The user publishes a binary event of kind `link`, addressable with `d = legacy_pk`, the 32-byte x-only BIP-340 public key, signed by a hot key. Its fields carry:
 
    ```text
    LinkBody = legacy_event bytes ‖ nid u8[32]   // the signed legacy event from step 1, byte for byte
