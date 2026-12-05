@@ -408,7 +408,7 @@ Splitting markdown into segments would break parsing when a reference sits insid
 
 ### 4.8 Private section
 
-`private` holds `nonce u8[24] ‖ ciphertext`, XChaCha20-Poly1305 with a fresh random 192-bit nonce from a CSPRNG (never derived from the event or key). The 32-byte AEAD key is HKDF-SHA256(ikm = the account data key from section 7, salt = the nonce, info = `nostr/private-v1` ‖ the event header (`version` through `d`, exactly as serialized in the body)), so a ciphertext lifted from one event fails to decrypt under another. Ref segments and `ref:N` links in private content point into the private refs. Relays don't index private refs. The kind defines who can decrypt the section (section 7).
+`private` holds `nonce u8[24] ‖ ciphertext`, XChaCha20-Poly1305 with a fresh random 192-bit nonce from a CSPRNG (never derived from the event or key). The 32-byte AEAD key is HKDF-SHA256(ikm = the account data key from section 7, salt = the nonce, info = `nostr/private-v1` ‖ the event header (`version` through `d`, exactly as serialized in the body), L = 32 bytes); the stored 24-byte `nonce` is used directly as the XChaCha20-Poly1305 nonce (it is not reused as a zero-constant), so a ciphertext lifted from one event fails to decrypt under another. Ref segments and `ref:N` links in private content point into the private refs. Relays don't index private refs. The kind defines who can decrypt the section (section 7).
 
 ### 4.9 Locators
 
