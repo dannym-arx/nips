@@ -105,7 +105,7 @@ Sig       = list<bytes>          // one signature per component, in the same ord
 - A Key MUST contain at least one classical and at least one post-quantum component, and every component MUST use an algorithm registered for the key's role. More than two components are allowed, for example SLH-DSA, ML-DSA-87 and Ed25519 in one root key.
 - Every component signs the same digest with the same label (section 2.1).
 - A key can't be split. `key_id` and the inception record commit to the whole Key, so the signature of one component alone matches no key.
-- Ed25519 signatures are verified under the ZIP-215 rules, and ECDSA signatures MUST have a low S value. Otherwise two relays could disagree about the same signature.
+- Ed25519 signatures are verified under the ZIP-215 rules, and ECDSA signatures MUST have a low S value and the fixed-width encoding `r ‖ s`, 32 bytes each, not DER. Otherwise two relays could disagree about the same signature.
 - The KEM is hybrid too. X-Wing holds as long as either ML-KEM-768 or X25519 does.
 
 The recommended root key is SLH-DSA-SHA2-128s with a classical component. SLH-DSA depends only on hash functions, a different assumption from the lattice-based hot keys. If ML-DSA breaks, the roots can still revoke every hot key and move to another algorithm. The classical component can live on a hardware token, since most tokens sign with Ed25519 or P-256 but not with SLH-DSA. The recommended hot key is BIP-340 with ML-DSA-44.
@@ -116,7 +116,7 @@ Performance doesn't drive any of these choices. A hybrid key runs both algorithm
 
 Kinds, classes, algorithms, relations, target types, segment types, global field numbers, directives, frame types and reason codes all live in one registry file in the spec repository. A number is assigned when its NIP merges. Numbers are never reused. There is no experimental range on the public network; experiments run on private relays.
 
-Relays need a registry update only to accept a new directive type (section 4.4) or a new signature algorithm. Relays and clients MUST implement every registered signature algorithm that isn't reserved, so the algorithms a user picks never limit which relays accept their events. Unknown kinds, relations, target types and fields need no relay update (sections 4.5 and 5).
+Relays need a registry update only to accept a new directive type (section 4.4) or a new signature algorithm. Relays and clients MUST implement the mandatory core: BIP-340 (5), ML-DSA-44 (1) and the X-Wing KEM (16), plus the hybrid rules of section 2.3. Every other registered algorithm is optional: a relay advertises the algorithms it verifies alongside its other limits, and a client picks root and hot algorithms its relays can verify. This trades the guarantee that any user's algorithms work everywhere for not forcing every implementation to ship every new algorithm on day one. Unknown kinds, relations, target types and fields need no relay update (sections 4.5 and 5).
 
 ## 3. Identity
 
@@ -147,7 +147,7 @@ A 2-of-3 root set (hardware key, paper backup, social recovery) is the recommend
 ### 3.2 Seeds
 
 - Every seed is 32 bytes from a CSPRNG. No key is ever derived from a legacy `nsec` or from a legacy NIP-06 mnemonic. The link record in section 9 proves continuity with the old key instead.
-- Each key component is derived with HKDF-SHA256 from the seed, with `info` set to the label followed by the component's `alg` byte, expanded to the seed length the algorithm's key generation takes.
+- Each key component is derived with HKDF-SHA256 from the seed, with `info` set to the label followed by the component's `alg` byte, expanded to the seed length the algorithm's key generation takes. If the expansion isn't a valid secret key for the algorithm — a BIP-340 scalar of zero, or at or above the curve order — the component is re-expanded with a counter byte appended to `info`, starting at 1.
 - The next root set SHOULD come from a separate seed, stored separately. If both sets come from one seed, pre-rotation protects against a leaked root key but not against a leaked seed.
 - Hot keys are generated on the device that uses them. Their secret keys never leave that device.
 
@@ -197,7 +197,7 @@ A client or relay MUST check, in order:
 
 States are ordered by the pair `(number of establishments, seq)`. A state with a lower pair than the cached one is ignored. Ordering on establishments first means a thief holding an old root set can't override a rotation by publishing a higher `seq`. `prev` gives each state a hash link to its predecessor for audits. Gaps are allowed, because a client may miss states.
 
-Two validly signed states with the same pair and different `state_id` prove that the roots signed conflicting states. Relays keep and serve both, and clients mark the identity as compromised.
+Two validly signed states with the same pair and different `state_id` prove that the roots signed conflicting states. Relays keep and serve both, and clients quarantine the identity — they show a warning instead of its content — until a valid state with a higher pair than both forks replaces them. A thief holding the current roots can keep a fork alive, so the durable fix is an establishment rotation (section 3.1), which the thief can't follow.
 
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="https://cherry.cyberguy.fyi/431a30292ad297c40b2e4051eff8c69d224dfc43c45112230564e4927672f536.svg">
@@ -318,6 +318,7 @@ Ref = relation uvar ‖ type uvar ‖ target bytes
 - An empty Topic namespace means a hashtag, and its value MUST be lowercase. A namespaced Topic replaces the NIP-32 `L` and `l` tags.
 - The optional kind on an Event target makes filters like "comments on events of kind X" possible without fetching the targets.
 - Relays answer prefix queries on Geo targets. One ref replaces the repeated `g` tags at every precision.
+- A client that fetches a Blob target MUST verify the sha256 digest and the size against the target before using the blob, and SHOULD treat a `mime` it can't use as an opaque download.
 - `relation` MUST NOT be 0. A list MUST NOT contain the same `(relation, type, target)` twice. Order is significant, because content segments point into the list by index.
 - Relays index every ref by `(type, target)` and by `(relation, type, target)`. They do this even for relations and types they don't know, because the target is length-prefixed and they can index it as opaque bytes. Relays MAY cap the number of refs per event and advertise the cap.
 
@@ -407,7 +408,7 @@ Splitting markdown into segments would break parsing when a reference sits insid
 
 ### 4.8 Private section
 
-`private` holds an encrypted `refs ‖ fields ‖ content_type ‖ content`. Ref segments and `ref:N` links in private content point into the private refs. Relays don't index private refs. The kind defines who can decrypt the section (section 7).
+`private` holds an encrypted `refs ‖ fields ‖ content_type ‖ content`: `nonce u8[24] ‖ ciphertext`, XChaCha20-Poly1305 with a fresh random nonce, the account data key from section 7, and the event header (`version` through `d`) as AAD, so a ciphertext lifted from one event doesn't decrypt under another. Ref segments and `ref:N` links in private content point into the private refs. Relays don't index private refs. The kind defines who can decrypt the section (section 7).
 
 ### 4.9 Locators
 
@@ -644,6 +645,7 @@ A filter matches an event only if every non-empty field matches. A field matches
 There is no login. A relay learns who a client is only from the signed events the client publishes over that connection.
 
 - Clients SHOULD read over a different connection from the one they publish signed events on. Otherwise the relay can tie everything the client reads to the identity that published.
+- Clients SHOULD fetch key states, key packages and mailbox-tag filters on the read-only connection too. Those lookups tell the relay who the client interacts with and which mailboxes it reads.
 - Clients SHOULD publish anonymous events over a connection that carries no signed events, for the same reason.
 - Separate connections don't hide a shared IP address. Clients that need that use Tor or a VPN.
 
@@ -775,7 +777,7 @@ Clients that publish to both protocols generate both formats from their own data
 The link proves that a legacy key and a new identity belong to the same person.
 
 1. The user publishes a legacy event of a newly registered link kind, with the tag `["nid", <hex nid>]`, signed by the secp256k1 key.
-2. The user publishes a binary event of kind `link`, addressable with `d = legacy_pk`, signed by a hot key. Its fields carry:
+2. The user publishes a binary event of kind `link`, addressable with `d = legacy_pk`, the 32-byte x-only BIP-340 public key, signed by a hot key. Its fields carry:
 
    ```text
    LinkBody = legacy_event bytes ‖ nid u8[32]   // the signed legacy event from step 1, byte for byte
